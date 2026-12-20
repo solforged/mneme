@@ -2,8 +2,8 @@ use crate::StartTab;
 use chrono::{DateTime, Utc};
 use mneme_core::{
     Card, CardStage, Deck, DeckStats, FsrsConfig, Rating, ReviewEvent, Task, TaskState,
-    VaultStatus, VaultStore, format_duration, preview_intervals, replay_events,
-    store::DueCard,
+    VaultStatus, VaultStore, format_duration, fsrs::count_reviewed_on_day, preview_intervals,
+    replay_events, store::DueCard,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,10 +12,14 @@ use std::time::{Duration, Instant};
 use tern_sdk::{
     Font, Input, Options, Session, SurfaceOptions, nodes, spans,
     ui::{
-        self, BadgeSpec, Bound, Column, Extent, Node, StatItem, TableRow, Text, TextAlign,
+        self, BadgeSpec, Bound, Column, Extent, Node, Span, StatItem, TableRow, Text, TextAlign,
         TextCell, Tone, View,
     },
 };
+
+/// One fixed width for every side panel, so the layout holds still between
+/// cards, decks, and tasks.
+const SIDE_PANEL: Bound = Bound::w(Extent::Ch(42.0));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveTab {
@@ -260,9 +264,23 @@ impl AppState {
             .collect()
     }
 
-    fn selected_deck_stats(&self) -> Option<&DeckStats> {
-        let id = self.selected_deck.as_deref()?;
+    fn deck_stats_by_id(&self, id: &str) -> Option<&DeckStats> {
         self.deck_stats.iter().find(|d| d.id == id)
+    }
+
+    fn selected_deck_stats(&self) -> Option<&DeckStats> {
+        self.deck_stats_by_id(self.selected_deck.as_deref()?)
+    }
+
+    /// Today's reviews, scoped to the drilled deck when one is set.
+    fn reviewed_today(&self) -> usize {
+        let Some(id) = self.deck_filter.as_deref() else {
+            return self.status.reviewed_today;
+        };
+        let deck = self.decks.iter().find(|d| d.id == id);
+        count_reviewed_on_day(&self.events, Utc::now(), |card_id| {
+            deck.is_some_and(|d| d.cards.iter().any(|c| c.id == card_id))
+        })
     }
 
     fn selected_task_ref(&self) -> Option<&Task> {
@@ -400,7 +418,10 @@ impl AppState {
                 self.card_shown_at = Instant::now();
                 self.tab = ActiveTab::Drill;
                 self.reload();
-                self.note = format!("Drilling deck '{id}'");
+                let title = self
+                    .deck_stats_by_id(&id)
+                    .map_or(id.as_str(), |d| d.title.as_str());
+                self.note = format!("Drilling {title}");
             }
             Msg::SetTaskFilter(filter) => {
                 self.task_filter = filter;
@@ -445,7 +466,7 @@ impl AppState {
     fn open_in_tern(&mut self, spec: &str) {
         let resolved = resolve_source_path(self.store.root(), spec);
         match Command::new("tern")
-            .args(["open", "--split", "right"])
+            .args(["open", "--preview"])
             .arg(&resolved)
             .status()
         {
@@ -473,11 +494,13 @@ impl AppState {
     }
 
     fn head(&self) -> ui::Row<Msg> {
-        let scope = self
-            .deck_filter
-            .as_deref()
-            .map(|d| format!("deck: {d}"))
-            .unwrap_or_else(|| self.store.root().display().to_string());
+        let scope = match self.deck_filter.as_deref() {
+            Some(id) => format!(
+                "deck: {}",
+                self.deck_stats_by_id(id).map_or(id, |d| d.title.as_str())
+            ),
+            None => self.store.root().display().to_string(),
+        };
 
         let title = ui::text(spans![
             ui::span("Mneme").style("title"),
@@ -487,7 +510,7 @@ impl AppState {
         .key("title");
 
         let mut end_children: Vec<Node<Msg>> = Vec::new();
-        if self.deck_filter.is_some() {
+        if self.deck_filter.is_some() && self.tab != ActiveTab::Tasks {
             end_children.push(
                 ui::button("All decks")
                     .key("clear_filter")
@@ -535,22 +558,41 @@ impl AppState {
     }
 
     fn stats(&self) -> ui::Stats<Msg> {
-        let mut due_tile = StatItem::new("Due now", self.status.cards_due.to_string()).sub(
-            format!(
-                "{} new · {} learning",
-                self.status.cards_new, self.status.cards_learning
+        let scoped = self
+            .deck_filter
+            .as_deref()
+            .and_then(|id| self.deck_stats_by_id(id));
+        let (due, new, learning, mastered, active, scope_sub) = match scoped {
+            Some(d) => (
+                d.due_now,
+                d.new_cards,
+                d.learning,
+                d.mastered,
+                d.active,
+                "this deck".to_owned(),
             ),
-        );
-        if self.status.cards_due > 0 {
+            None => (
+                self.status.cards_due,
+                self.status.cards_new,
+                self.status.cards_learning,
+                self.deck_stats.iter().map(|d| d.mastered).sum(),
+                self.status.cards_total,
+                format!("{} deck(s)", self.status.decks),
+            ),
+        };
+
+        let mut due_tile = StatItem::new("Due now", due.to_string())
+            .sub(format!("{new} new · {learning} learning"));
+        if due > 0 {
             due_tile = due_tile.tone(Tone::Accent);
         } else {
             due_tile = due_tile.tone(Tone::Success);
         }
 
-        let mut today_tile =
-            StatItem::new("Reviewed today", self.status.reviewed_today.to_string())
-                .sub(format!("host: {}", self.store.host()));
-        if self.status.reviewed_today > 0 {
+        let reviewed = self.reviewed_today();
+        let mut today_tile = StatItem::new("Reviewed today", reviewed.to_string())
+            .sub(format!("host: {}", self.store.host()));
+        if reviewed > 0 {
             today_tile = today_tile.tone(Tone::Success);
         }
 
@@ -570,10 +612,7 @@ impl AppState {
             tasks_tile = tasks_tile.tone(Tone::Info);
         }
 
-        let mastered: usize = self.deck_stats.iter().map(|d| d.mastered).sum();
-        let mastery_tile =
-            StatItem::new("Mastered", format!("{mastered}/{}", self.status.cards_total))
-                .sub(format!("{} deck(s)", self.status.decks));
+        let mastery_tile = StatItem::new("Mastered", format!("{mastered}/{active}")).sub(scope_sub);
 
         ui::stats([due_tile, today_tile, tasks_tile, mastery_tile])
     }
@@ -583,31 +622,23 @@ impl AppState {
         let deck_count = self.deck_stats.len();
         let task_count = self.status.tasks_open;
 
-        let drill_label = if due_count == 0 {
-            spans!["Drill"]
-        } else {
-            spans!["Drill ", ui::span(due_count.to_string()).style("accent")]
-        };
-        let decks_label = spans!["Decks ", ui::span(deck_count.to_string()).style("muted")];
-        let tasks_label = if task_count > 0 {
-            spans!["Tasks ", ui::span(task_count.to_string()).style("accent")]
-        } else {
-            spans!["Tasks"]
+        let counted = |name: &str, n: usize| {
+            if n == 0 {
+                name.to_owned()
+            } else {
+                format!("{name} {n}")
+            }
         };
 
-        // Include active tab and counts in the key so any tab-strip change
-        // remounts `sf-tabs` cleanly; Tern 1.0.0's in-place `Op::Set` on
-        // `tabs` duplicates multi-span tab labels.
+        // Plain single-span labels: Tern 1.0.0 sometimes draws multi-span
+        // tab labels twice, on the first render as well as on updates.
         ui::tabs()
-            .key(format!(
-                "nav_{}_{due_count}_{deck_count}_{task_count}",
-                self.tab.id()
-            ))
+            .key("nav")
             .active(self.tab.id())
             .on_select(|id| Msg::SelectTab(id.to_owned()))
-            .tab("drill", drill_label)
-            .tab("decks", decks_label)
-            .tab("tasks", tasks_label)
+            .tab("drill", counted("Drill", due_count))
+            .tab("decks", format!("Decks {deck_count}"))
+            .tab("tasks", counted("Tasks", task_count))
     }
 
     fn body(&self, plain: bool) -> Node<Msg> {
@@ -625,7 +656,7 @@ impl AppState {
                 .key("caught_up")
                 .tone(Tone::Success)
                 .head("All caught up")
-                .meta(format!("{} reviewed today", self.status.reviewed_today))
+                .meta(format!("{} reviewed today", self.reviewed_today()))
                 .child(ui::text(next_due_msg).key("msg"))
                 .child(
                     ui::row()
@@ -664,17 +695,17 @@ impl AppState {
 
         let mut prompt_card = ui::card()
             .key("prompt_card")
-            .head(format!(
-                "{}  ({} remaining)",
-                card.id,
-                self.due_queue.len()
-            ))
+            .head(format!("{}  ({} remaining)", card.id, self.due_queue.len()))
             .meta(card.source.clone().unwrap_or_default())
             .child(badges)
-            .child(ui::text(card.prompt.clone()).key("prompt"));
+            .child(ui::text(inline_spans(&card.prompt)).key("prompt"));
 
         if let Some(code) = &card.code {
-            prompt_card = prompt_card.child(code_snippet_card(code, card.code_lang.as_deref()));
+            let mut block = ui::code(code.clone()).key("code_block");
+            if let Some(lang) = &card.code_lang {
+                block = block.lang(lang.clone());
+            }
+            prompt_card = prompt_card.child(block);
         }
 
         let mut col_children: Vec<Node<Msg>> = nodes![prompt_card];
@@ -684,28 +715,21 @@ impl AppState {
                 .key("answer_card")
                 .tone(Tone::Success)
                 .head("Answer")
-                .child(ui::text(card.answer.clone()).key("answer_text"));
+                .child(ui::text(inline_spans(&card.answer)).key("answer_text"));
             if let Some(notes) = &card.notes {
-                answer_card =
-                    answer_card.child(ui::text(ui::span(notes).style("muted")).key("notes"));
+                let muted: Vec<Span> = inline_spans(notes)
+                    .into_iter()
+                    .map(|s| s.style("muted"))
+                    .collect();
+                answer_card = answer_card.child(ui::text(muted).key("notes"));
             }
 
             let rate_row = ui::row()
                 .key("rate_row")
                 .gap("sm")
-                .child(rating_button(
-                    Rating::Again,
-                    "1",
-                    previews[0].1,
-                    "danger",
-                ))
+                .child(rating_button(Rating::Again, "1", previews[0].1, "danger"))
                 .child(rating_button(Rating::Hard, "2", previews[1].1, "quiet"))
-                .child(rating_button(
-                    Rating::Good,
-                    "3",
-                    previews[2].1,
-                    "primary",
-                ))
+                .child(rating_button(Rating::Good, "3", previews[2].1, "primary"))
                 .child(rating_button(Rating::Easy, "4", previews[3].1, "quiet"));
             answer_card = answer_card.child(rate_row);
             col_children.push(answer_card.into());
@@ -762,10 +786,7 @@ impl AppState {
                 .gap("lg")
                 .children(nodes![
                     main_col,
-                    meta_card
-                        .key("card_meta")
-                        .min(Bound::w(Extent::Ch(34.0)))
-                        .max(Bound::w(Extent::Ch(42.0)))
+                    meta_card.key("card_meta").min(SIDE_PANEL).max(SIDE_PANEL)
                 ])
                 .into()
         }
@@ -785,7 +806,7 @@ impl AppState {
                 .item("Lapses", mono(p.lapses.to_string()));
         }
         if let Some(src) = &card.source {
-            kv = kv.item("Source", mono(src.clone()));
+            kv = kv.item("Source", path(src.clone()));
         }
 
         let mut panel = ui::card().head("Memory state").child(kv);
@@ -810,8 +831,16 @@ impl AppState {
             .on_select(|id| Msg::SelectDeck(id.to_owned()))
             .on_activate(|id| Msg::DrillDeck(id.to_owned()))
             .col(Column::new("title", "Deck").grow(1.0).priority(6.0))
-            .col(Column::new("due", "Due").align(TextAlign::End).priority(5.0))
-            .col(Column::new("new", "New").align(TextAlign::End).priority(4.0))
+            .col(
+                Column::new("due", "Due")
+                    .align(TextAlign::End)
+                    .priority(5.0),
+            )
+            .col(
+                Column::new("new", "New")
+                    .align(TextAlign::End)
+                    .priority(4.0),
+            )
             .col(
                 Column::new("mastered", "Mastered")
                     .align(TextAlign::End)
@@ -858,18 +887,14 @@ impl AppState {
         ];
 
         if let Some(d) = self.selected_deck_stats() {
-            let mut detail = ui::card()
-                .key("deck_detail")
-                .head(d.title.clone())
-                .meta(mono(format!("decks/{}.json", d.id)))
-                .end(
-                    ui::button("Drill deck")
-                        .key("drill_btn")
-                        .variant("primary")
-                        .size("sm")
-                        .keys(["enter"])
-                        .on_click(Msg::DrillDeck(d.id.clone())),
-                );
+            let mut detail = ui::card().key("deck_detail").head(d.title.clone()).end(
+                ui::button("Drill deck")
+                    .key("drill_btn")
+                    .variant("primary")
+                    .size("sm")
+                    .keys(["enter"])
+                    .on_click(Msg::DrillDeck(d.id.clone())),
+            );
             if !d.description.is_empty() {
                 detail = detail.child(ui::text(d.description.clone()).key("desc"));
             }
@@ -878,17 +903,13 @@ impl AppState {
                 .item("Due now", mono(d.due_now.to_string()))
                 .item("New", mono(d.new_cards.to_string()))
                 .item("Learning", mono(d.learning.to_string()))
-                .item("Mastered", mono(format!("{}/{}", d.mastered, d.active)));
+                .item("Mastered", mono(format!("{}/{}", d.mastered, d.active)))
+                .item("File", path(format!("decks/{}.json", d.id)));
             if let Some(src) = &d.source {
-                kv = kv.item("Source", mono(src.clone()));
+                kv = kv.item("Source", path(src.clone()));
             }
             detail = detail.child(kv);
-            parts.push(
-                detail
-                    .min(Bound::w(Extent::Ch(38.0)))
-                    .max(Bound::w(Extent::Ch(48.0)))
-                    .into(),
-            );
+            parts.push(detail.min(SIDE_PANEL).max(SIDE_PANEL).into());
         }
 
         if plain {
@@ -906,16 +927,14 @@ impl AppState {
     fn tasks_body(&self, plain: bool) -> Node<Msg> {
         let today = Utc::now().date_naive();
         let filtered = self.filtered_tasks();
+        let any_due = filtered.iter().any(|t| t.due.is_some());
 
-        let filter_bar = ui::row()
-            .key("task_filters")
-            .gap("sm")
-            .children(nodes![
-                filter_button(TaskFilter::Open, self.task_filter),
-                filter_button(TaskFilter::Next, self.task_filter),
-                filter_button(TaskFilter::All, self.task_filter),
-                filter_button(TaskFilter::Done, self.task_filter),
-            ]);
+        let filter_bar = ui::row().key("task_filters").gap("sm").children(nodes![
+            filter_button(TaskFilter::Open, self.task_filter),
+            filter_button(TaskFilter::Next, self.task_filter),
+            filter_button(TaskFilter::All, self.task_filter),
+            filter_button(TaskFilter::Done, self.task_filter),
+        ]);
 
         let mut table = ui::table()
             .key("tasks_table")
@@ -924,19 +943,20 @@ impl AppState {
             .on_select(|id| Msg::SelectTask(id.to_owned()))
             .on_activate(|id| Msg::ToggleTask(id.to_owned()))
             .col(Column::new("state", "State").priority(5.0))
-            .col(Column::new("text", "Task").grow(1.0).priority(6.0))
-            .col(
+            .col(Column::new("text", "Task").grow(1.0).priority(6.0));
+        if any_due {
+            table = table.col(
                 Column::new("due", "Due")
                     .mono(true)
                     .align(TextAlign::End)
                     .priority(4.0),
-            )
-            .col(
-                Column::new("file", "Source")
-                    .mono(true)
-                    .align(TextAlign::End)
-                    .priority(3.0),
             );
+        }
+        table = table.col(
+            Column::new("file", "Source")
+                .align(TextAlign::End)
+                .priority(3.0),
+        );
 
         if let Some(sel) = &self.selected_task {
             table = table.selected(sel.as_str());
@@ -944,20 +964,22 @@ impl AppState {
 
         for t in &filtered {
             let tone = task_tone(t.state, t.is_overdue(today));
-            let due_str = t
-                .due
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "—".into());
-            table = table.row(
-                TableRow::new(t.location())
-                    .cell(
-                        "state",
-                        BadgeSpec::new(t.state.label()).tone(tone.clone()),
-                    )
-                    .cell("text", TextCell::new(t.text.clone()).dot(tone))
-                    .cell("due", due_str)
-                    .cell("file", t.file.clone()),
-            );
+            let file_name = t
+                .file
+                .rsplit_once('/')
+                .map_or(t.file.as_str(), |(_, name)| name);
+            let mut row = TableRow::new(t.location())
+                .cell("state", BadgeSpec::new(t.state.label()).tone(tone))
+                .cell("text", TextCell::new(inline_spans(&t.text)))
+                .cell("file", path(file_name));
+            if any_due {
+                let due_str = t
+                    .due
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| "—".into());
+                row = row.cell("due", due_str);
+            }
+            table = table.row(row);
         }
 
         let mut parts: Vec<Node<Msg>> = nodes![
@@ -979,7 +1001,7 @@ impl AppState {
             let mut kv = ui::kv()
                 .key("task_kv")
                 .item("State", t.state.label())
-                .item("Location", mono(loc.clone()));
+                .item("Location", path(loc.clone()));
             if let Some(sec) = &t.section {
                 kv = kv.item("Section", sec.clone());
             }
@@ -1001,7 +1023,7 @@ impl AppState {
                     .map(|tg| format!("#{tg}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                kv = kv.item("Tags", mono(joined));
+                kv = kv.item("Tags", joined);
             }
 
             let buttons = ui::row()
@@ -1036,16 +1058,10 @@ impl AppState {
             let detail = ui::card()
                 .key("task_detail")
                 .head("Task detail")
-                .meta(t.file.clone())
-                .child(ui::text(t.text.clone()).key("task_text"))
+                .child(ui::text(inline_spans(&t.text)).key("task_text"))
                 .child(kv)
                 .child(buttons);
-            parts.push(
-                detail
-                    .min(Bound::w(Extent::Ch(38.0)))
-                    .max(Bound::w(Extent::Ch(50.0)))
-                    .into(),
-            );
+            parts.push(detail.min(SIDE_PANEL).max(SIDE_PANEL).into());
         }
 
         if plain {
@@ -1061,83 +1077,60 @@ impl AppState {
     }
 
     fn legend(&self) -> ui::Row<Msg> {
-        let key = |k: &str| ui::span(k).style("key");
-        let muted = |t: &str| ui::span(t).style("muted");
-
-        let keys = match self.tab {
+        // Only keys that do something right now.
+        let mut entries: Vec<(&[&str], &str)> = Vec::new();
+        match self.tab {
             ActiveTab::Drill => {
-                if self.revealed {
-                    spans![
-                        key("1"),
-                        muted(" again  "),
-                        key("2"),
-                        muted(" hard  "),
-                        key("3"),
-                        muted(" good  "),
-                        key("4"),
-                        muted(" easy  "),
-                        key("u"),
-                        muted(" undo  "),
-                        key("tab"),
-                        muted(" view  "),
-                        key("q"),
-                        muted(" quit"),
-                    ]
-                } else {
-                    spans![
-                        key("space"),
-                        muted(" reveal  "),
-                        key("s"),
-                        muted(" skip  "),
-                        key("o"),
-                        muted(" source  "),
-                        key("u"),
-                        muted(" undo  "),
-                        key("tab"),
-                        muted(" view  "),
-                        key("q"),
-                        muted(" quit"),
-                    ]
+                if let Some(due) = self.current_due() {
+                    if self.revealed {
+                        entries.extend([
+                            (&["1"][..], "again"),
+                            (&["2"], "hard"),
+                            (&["3"], "good"),
+                            (&["4"], "easy"),
+                        ]);
+                    } else {
+                        entries.extend([(&["space"][..], "reveal"), (&["s"], "skip")]);
+                        if due.card.source.is_some() {
+                            entries.push((&["o"], "source"));
+                        }
+                    }
+                }
+                if self.last_review.is_some() {
+                    entries.push((&["u"], "undo"));
+                }
+                if self.deck_filter.is_some() {
+                    entries.push((&["a"], "all decks"));
                 }
             }
-            ActiveTab::Decks => spans![
-                key("j"),
-                key("k"),
-                muted(" move  "),
-                key("enter"),
-                muted(" drill deck  "),
-                key("a"),
-                muted(" all decks  "),
-                key("tab"),
-                muted(" view  "),
-                key("q"),
-                muted(" quit"),
-            ],
-            ActiveTab::Tasks => spans![
-                key("j"),
-                key("k"),
-                muted(" move  "),
-                key("space"),
-                muted(" done  "),
-                key("c"),
-                muted(" cycle  "),
-                key("f"),
-                muted(" filter  "),
-                key("o"),
-                muted(" open  "),
-                key("tab"),
-                muted(" view  "),
-                key("q"),
-                muted(" quit"),
-            ],
-        };
+            ActiveTab::Decks => entries.extend([
+                (&["j", "k"][..], "move"),
+                (&["enter"], "drill deck"),
+                (&["a"], "all decks"),
+            ]),
+            ActiveTab::Tasks => entries.extend([
+                (&["j", "k"][..], "move"),
+                (&["space"], "done"),
+                (&["c"], "cycle"),
+                (&["f"], "filter"),
+                (&["o"], "open"),
+            ]),
+        }
+        entries.extend([(&["tab"][..], "view"), (&["q"], "quit")]);
+
+        let mut keys: Vec<Span> = Vec::new();
+        for (i, (combo, label)) in entries.iter().enumerate() {
+            keys.extend(combo.iter().map(|k| ui::span(*k).style("key")));
+            let sep = if i + 1 < entries.len() { "  " } else { "" };
+            keys.push(ui::span(format!(" {label}{sep}")).style("muted"));
+        }
 
         ui::row()
             .key("legend")
             .justify("between")
             .align("center")
             .child(ui::text(keys).key("keys"))
-            .child(ui::text(muted(&self.note)).key("note"))
+            .child(ui::text(ui::span(&self.note).style("muted")).key("note"))
     }
 
     fn next_upcoming_due_message(&self) -> String {
@@ -1158,8 +1151,9 @@ impl AppState {
                 "No cards due right now. Next card is due in {}.",
                 format_duration(due - now)
             ),
-            None => "No active cards in this view yet. Run /socratic-tutor to generate a deck."
-                .into(),
+            None => {
+                "No active cards in this view yet. Run /socratic-tutor to generate a deck.".into()
+            }
         }
     }
 }
@@ -1171,7 +1165,7 @@ fn rating_button(
     variant: &'static str,
 ) -> ui::Button<Msg> {
     ui::button(format!(
-        "{hotkey} {} · {}",
+        "{} · {}",
         rating.label(),
         format_duration(interval)
     ))
@@ -1182,28 +1176,12 @@ fn rating_button(
 }
 
 fn filter_button(filter: TaskFilter, active: TaskFilter) -> ui::Button<Msg> {
-    let variant = if filter == active {
-        "primary"
-    } else {
-        "quiet"
-    };
+    let variant = if filter == active { "primary" } else { "quiet" };
     ui::button(filter.label())
         .key(format!("flt_{}", filter.label()))
         .variant(variant)
         .size("sm")
         .on_click(Msg::SetTaskFilter(filter))
-}
-
-fn code_snippet_card(code: &str, lang: Option<&str>) -> ui::Card<Msg> {
-    let mut lines: Vec<Node<Msg>> = Vec::new();
-    for (idx, line) in code.lines().enumerate() {
-        let display = if line.is_empty() { " " } else { line };
-        lines.push(ui::text(mono(display)).key(format!("cl_{idx}")).into());
-    }
-    ui::card()
-        .key("code_block")
-        .head(lang.unwrap_or("code"))
-        .child(ui::col().key("code_lines").children(lines))
 }
 
 fn stage_tone(stage: CardStage) -> Tone {
@@ -1258,11 +1236,7 @@ fn resolve_source_path(vault_root: &std::path::Path, spec: &str) -> String {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("src/nix-config")
                 .join(raw_path);
-            if in_nix.exists() {
-                in_nix
-            } else {
-                in_vault
-            }
+            if in_nix.exists() { in_nix } else { in_vault }
         }
     };
     match suffix {
@@ -1283,8 +1257,72 @@ fn split_path_and_line(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Tabular figures for numbers (the `mono` token is not a monospace font).
 fn mono(v: impl Into<String>) -> Text {
     ui::span(v).style("mono").into()
+}
+
+fn path(v: impl Into<String>) -> Text {
+    ui::span(v).style("path").into()
+}
+
+/// Inline Markdown as spans: `code`, **strong**, *em*, and `[text](url)`
+/// drawn as its text (wiki links are relative, so there is nowhere to go).
+/// Unclosed markers stay literal.
+fn inline_spans(src: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        let styled = match c {
+            '`' => delimited(rest, "`").map(|(t, after)| (Some("code"), t, after)),
+            '*' if rest.starts_with("**") => {
+                delimited(rest, "**").map(|(t, after)| (Some("strong"), t, after))
+            }
+            '*' => delimited(rest, "*").map(|(t, after)| (Some("em"), t, after)),
+            '[' => link_text(rest).map(|(t, after)| (None, t, after)),
+            _ => None,
+        };
+        match styled {
+            Some((None, text, after)) => {
+                plain.push_str(text);
+                rest = after;
+            }
+            Some((Some(token), text, after)) => {
+                if !plain.is_empty() {
+                    out.push(Span::new(std::mem::take(&mut plain)));
+                }
+                out.push(Span::new(text).style(token));
+                rest = after;
+            }
+            None => {
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    if !plain.is_empty() {
+        out.push(Span::new(plain));
+    }
+    out
+}
+
+/// Splits `delim body delim after` into `(body, after)`; the body must be
+/// non-empty and must not start with a space (so `a * b` stays literal).
+fn delimited<'a>(s: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
+    let body = &s[delim.len()..];
+    let end = body.find(delim)?;
+    let inner = &body[..end];
+    (!inner.is_empty() && !inner.starts_with(' ')).then(|| (inner, &body[end + delim.len()..]))
+}
+
+/// Splits `[text](url)after` into `(text, after)`.
+fn link_text(s: &str) -> Option<(&str, &str)> {
+    let close = s.find("](")?;
+    let text = &s[1..close];
+    let after = &s[close + 2..];
+    let end = after.find(')')?;
+    (!text.contains('[')).then(|| (text, &after[end + 1..]))
 }
 
 pub fn run_tui(
@@ -1341,9 +1379,8 @@ pub fn run_tui(
                             } else if key.is("a") && state.deck_filter.is_some() {
                                 state.handle_msg(Msg::ClearDeckFilter);
                             } else if key.is("o")
-                                && let Some(src) = state
-                                    .current_due()
-                                    .and_then(|d| d.card.source.clone())
+                                && let Some(src) =
+                                    state.current_due().and_then(|d| d.card.source.clone())
                             {
                                 state.handle_msg(Msg::OpenSource(src));
                             } else {
@@ -1400,4 +1437,36 @@ pub fn run_tui(
 
     session.close()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(src: &str) -> Vec<(String, Option<String>)> {
+        inline_spans(src).into_iter().map(|s| (s.t, s.s)).collect()
+    }
+
+    fn run(t: &str, s: Option<&str>) -> (String, Option<String>) {
+        (t.to_owned(), s.map(str::to_owned))
+    }
+
+    #[test]
+    fn inline_spans_styles_markers_and_keeps_stray_ones_literal() {
+        assert_eq!(
+            render("Run `cargo` on *A fork()* via [Mneme](../projects/mneme.md) **now**"),
+            vec![
+                run("Run ", None),
+                run("cargo", Some("code")),
+                run(" on ", None),
+                run("A fork()", Some("em")),
+                run(" via Mneme ", None),
+                run("now", Some("strong")),
+            ]
+        );
+        assert_eq!(
+            render("a * b, `unclosed, [#A] ünï"),
+            vec![run("a * b, `unclosed, [#A] ünï", None)]
+        );
+    }
 }

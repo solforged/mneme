@@ -455,7 +455,7 @@ impl VaultStore {
             cards_due: stats.iter().map(|s| s.due_now).sum(),
             cards_new: stats.iter().map(|s| s.new_cards).sum(),
             cards_learning: stats.iter().map(|s| s.learning).sum(),
-            reviewed_today: count_reviewed_on_day(&events, now),
+            reviewed_today: count_reviewed_on_day(&events, now, |_| true),
             tasks_open: tasks.iter().filter(|t| t.state.is_open()).count(),
             tasks_next: tasks.iter().filter(|t| t.state == TaskState::Next).count(),
             tasks_overdue: tasks.iter().filter(|t| t.is_overdue(today)).count(),

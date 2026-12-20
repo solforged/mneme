@@ -262,8 +262,13 @@ pub fn replay_events(events: &[ReviewEvent], cfg: &FsrsConfig) -> BTreeMap<Strin
     states
 }
 
-/// Count non-undone reviews recorded on the UTC calendar day of `now`.
-pub fn count_reviewed_on_day(events: &[ReviewEvent], now: DateTime<Utc>) -> usize {
+/// Count non-undone reviews of cards `in_scope` accepts, recorded on the UTC
+/// calendar day of `now`.
+pub fn count_reviewed_on_day(
+    events: &[ReviewEvent],
+    now: DateTime<Utc>,
+    in_scope: impl Fn(&str) -> bool,
+) -> usize {
     let day = now.date_naive();
     let undone: HashSet<(&str, DateTime<Utc>)> = events
         .iter()
@@ -279,7 +284,9 @@ pub fn count_reviewed_on_day(events: &[ReviewEvent], now: DateTime<Utc>) -> usiz
         .iter()
         .filter(|ev| match ev {
             ReviewEvent::Review { card_id, ts, .. } => {
-                ts.date_naive() == day && !undone.contains(&(card_id.as_str(), *ts))
+                ts.date_naive() == day
+                    && in_scope(card_id)
+                    && !undone.contains(&(card_id.as_str(), *ts))
             }
             ReviewEvent::Undo { .. } => false,
         })
