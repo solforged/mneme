@@ -579,29 +579,30 @@ impl AppState {
     }
 
     fn nav(&self) -> ui::Tabs<Msg> {
-        let drill_label = if self.due_queue.is_empty() {
+        let due_count = self.due_queue.len();
+        let deck_count = self.deck_stats.len();
+        let task_count = self.status.tasks_open;
+
+        let drill_label = if due_count == 0 {
             spans!["Drill"]
         } else {
-            spans![
-                "Drill ",
-                ui::span(self.due_queue.len().to_string()).style("accent"),
-            ]
+            spans!["Drill ", ui::span(due_count.to_string()).style("accent")]
         };
-        let decks_label = spans![
-            "Decks ",
-            ui::span(self.deck_stats.len().to_string()).style("muted"),
-        ];
-        let tasks_label = if self.status.tasks_open > 0 {
-            spans![
-                "Tasks ",
-                ui::span(self.status.tasks_open.to_string()).style("accent"),
-            ]
+        let decks_label = spans!["Decks ", ui::span(deck_count.to_string()).style("muted")];
+        let tasks_label = if task_count > 0 {
+            spans!["Tasks ", ui::span(task_count.to_string()).style("accent")]
         } else {
             spans!["Tasks"]
         };
 
+        // Include active tab and counts in the key so any tab-strip change
+        // remounts `sf-tabs` cleanly; Tern 1.0.0's in-place `Op::Set` on
+        // `tabs` duplicates multi-span tab labels.
         ui::tabs()
-            .key("nav")
+            .key(format!(
+                "nav_{}_{due_count}_{deck_count}_{task_count}",
+                self.tab.id()
+            ))
             .active(self.tab.id())
             .on_select(|id| Msg::SelectTab(id.to_owned()))
             .tab("drill", drill_label)
