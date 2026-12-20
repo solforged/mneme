@@ -1,0 +1,18 @@
+[package]
+name = "mneme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mneme"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+mneme-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tern-sdk.workspace = true

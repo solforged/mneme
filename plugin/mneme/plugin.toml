@@ -1,0 +1,8 @@
+schema = 1
+id = "mneme"
+name = "Mneme"
+version = "0.1.0"
+description = "Spaced repetition and org-style task drilling for your OKF wiki."
+icon = "brain"
+host = "host.luau"
+window = "window.luau"
