@@ -118,7 +118,7 @@ pub fn step(stage: CardStage, rating: Rating, now: DateTime<Utc>, cfg: &FsrsConf
                 due,
                 last_review: now,
                 reps: 1,
-                lapses: u32::from(rating == Rating::Again),
+                lapses: 0,
             };
             if next_stage {
                 CardStage::Learning(params)
@@ -341,6 +341,16 @@ mod tests {
             now = params.due;
         }
         assert!(stage.is_mastered());
+    }
+
+    #[test]
+    fn again_on_new_card_is_not_a_lapse() {
+        let cfg = FsrsConfig::default();
+        let learning = step(CardStage::New, Rating::Again, ts(0), &cfg);
+        assert_eq!(learning.params().unwrap().lapses, 0);
+        let due = learning.params().unwrap().due;
+        let again = step(learning, Rating::Again, due, &cfg);
+        assert_eq!(again.params().unwrap().lapses, 0);
     }
 
     #[test]
