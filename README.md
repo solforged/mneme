@@ -11,6 +11,7 @@ Spaced repetition (FSRS-4.5) and org-style Markdown task manager for an OKF v0.3
 ## Usage
 
 ```sh
+nix build            # result/bin/mneme and result/share/tern/plugins/mneme
 nix develop -c cargo build --release
 nix develop -c cargo run --release -- install
 mneme            # open Tern TUI (falls back to plain text outside Tern)
